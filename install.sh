@@ -44,8 +44,10 @@ systemctl --user enable --now code-tunnel-watchdog.timer
 systemctl --user enable --now code-tunnel-watchdog.path
 systemctl --user enable --now code-tunnel-update.timer
 
-# --- 把 ~/code 釘住 -------------------------------------------------------
+# --- 把 binary 釘住 -------------------------------------------------------
 #
+# 已經改用專用目錄的機器（見 bin/tunnel-state.sh）：確認目錄是唯讀就好，不需要 root。
+# 其餘的釘 ~/code：
 # chattr +i 之後 CLI 沒辦法就地把自己換掉（immutable 連 rename 走都擋），
 # 自我更新會失敗並繼續跑現行版本 — 雙 host 僵局的成因就此消失。
 # 更新改由 update-cli.sh 走「停 → 換 → 起」，時機可控。
@@ -55,6 +57,9 @@ if ((PIN == 1)); then
 		echo "找不到 $CLI，跳過釘住（先跑 deploy.sh 裝 CLI）"
 	elif cli_pinned; then
 		echo "$CLI 已經是釘住狀態"
+	elif cli_managed; then
+		chmod a-w -- "$MANAGED_DIR"
+		echo "已釘住 $CLI（目錄唯讀）：CLI 不能就地換掉自己"
 	elif sudo -n chattr +i -- "$CLI" 2>/dev/null || { [[ -t 0 ]] && sudo chattr +i -- "$CLI"; }; then
 		echo "已釘住 $CLI（chattr +i）：CLI 不能再就地換掉自己"
 	else

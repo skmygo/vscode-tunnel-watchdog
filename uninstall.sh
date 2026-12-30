@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# 移除 watchdog 與受控更新機制，並解開 ~/code 的釘住狀態
+# 移除 watchdog 與受控更新機制，並解開 binary 的釘住狀態
 # （解開之後 CLI 會恢復自我更新，也就恢復撞上雙 host 僵局的可能）。
 # 不會動 code-tunnel.service 本身，tunnel 照常運作。
 #
@@ -25,7 +25,11 @@ rm -f \
 
 systemctl --user daemon-reload
 
-if cli_pinned; then
+if cli_managed; then
+	# 專用目錄：解開不需要 root。service 繼續用那一份 binary（drop-in 留著），tunnel 不中斷
+	chmod u+w -- "$MANAGED_DIR"
+	echo "已解開 $MANAGED_DIR 的唯讀"
+elif cli_pinned; then
 	if sudo -n chattr -i -- "$CLI" 2>/dev/null || { [[ -t 0 ]] && sudo chattr -i -- "$CLI"; }; then
 		echo "已解開 $CLI 的 chattr +i"
 	else
