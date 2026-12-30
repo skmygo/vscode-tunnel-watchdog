@@ -7,8 +7,12 @@
 # （見 README 事故紀錄）。這支把更新改成 **先停 → 再換 → 再起**：
 # 舊映像在新 binary 落地之前就已經結束，僵局在物理上不可能形成。
 #
-# 搭配 install.sh 的 chattr +i（把 ~/code 釘住）使用 — CLI 自己換不動，
-# 更新就只會從這支走，時機由你決定而不是隨機發生在你連線的當下。
+# 搭配「釘住」使用 — CLI 自己換不動，更新就只會從這支走，
+# 時機由你決定而不是隨機發生在你連線的當下。釘住有兩種（見 tunnel-state.sh）：
+#   ~/code ＋ chattr +i     有免密碼 sudo 的機器，更新時自動解開、換檔、再釘回去
+#   專用目錄 ＋ 目錄唯讀     不需要 root。~/code 被 chattr +i 釘住、又拿不到免密碼 sudo 時，
+#                           這支會把新版裝進專用目錄、用 drop-in 讓 service 改跑那一份；
+#                           ~/code 完全不碰，失敗就拿掉 drop-in 回到它。之後的更新都在專用目錄裡做
 #
 # 用法：
 #   update-cli.sh            有新版才更新，沒有就直接結束
@@ -43,8 +47,12 @@ log() { printf '%s\n' "$*"; }
 # 暫時性錯誤，會自己退讓重試 — 每週自動跑時撞上就不必等下一週。
 CURL=(curl -fsSL --retry 4 --retry-delay 15 --retry-max-time 180)
 
+# 重啟後等 relay 連上，每 2 秒看一次、最多看幾次（測試會調小）
+CONNECT_TRIES="${CODE_TUNNEL_CONNECT_TRIES:-20}"
+
 service_stopped=0
 restore_needed=0
+switched=0
 was_pinned=no
 tmp=""
 
@@ -53,17 +61,45 @@ cleanup() {
 }
 trap cleanup EXIT
 
-pin() { sudo -n chattr +i -- "$CLI" 2>/dev/null; }
-unpin() { sudo -n chattr -i -- "$CLI" 2>/dev/null; }
+pin() {
+	if cli_managed; then chmod a-w -- "$MANAGED_DIR"; else sudo -n chattr +i -- "$CLI" 2>/dev/null; fi
+}
+unpin() {
+	if cli_managed; then chmod u+w -- "$MANAGED_DIR"; else sudo -n chattr -i -- "$CLI" 2>/dev/null; fi
+}
+
+# 把一個 binary 放到 $2：同目錄先落地再 rename，換檔是原子的
+put_binary() {
+	cp -- "$1" "$2.new" && chmod 755 "$2.new" && mv -f -- "$2.new" "$2"
+}
+
+# drop-in 的內容：沿用 unit 檔裡的 ExecStart，只把 ~/code 換成專用目錄那一份。
+# 參數不自己寫死 — `code tunnel service install` 哪天改了參數，下次更新就會跟上。
+dropin_content() {
+	local line
+	line=$(grep -m1 '^ExecStart=' "$UNIT_DIR/$UNIT" 2>/dev/null)
+	[[ "$line" == "ExecStart=$HOME_CLI "* ]] || return 1
+	printf '# 由 %s 產生：binary 放在唯讀的專用目錄，更新不需要 sudo\n' "update-cli.sh"
+	printf '[Service]\nExecStart=\nExecStart=%s %s\n' "$MANAGED_CLI" "${line#"ExecStart=$HOME_CLI "}"
+}
 
 # 出錯時盡力把機器留在「連得進去」的狀態：能還原就還原舊 binary，
 # 至少也要把服務拉回來 — 寧可停在舊版，不要停在沒有服務。
 die() {
 	log "錯誤：$*"
-	if ((restore_needed == 1)) && [[ -f "$BACKUP" ]]; then
+	if ((service_stopped == 1)); then
+		# 可能是新版起來之後才發現不對：先停掉，正在執行的 binary 蓋不掉（Text file busy），
+		# 而且不停的話下面的 start 什麼都不會做、繼續跑新版
+		systemctl --user stop "$UNIT"
+	fi
+	if ((switched == 1)); then
+		log "拿掉 $DROPIN，改回 $HOME_CLI"
+		rm -f -- "$DROPIN"
+		systemctl --user daemon-reload
+	elif ((restore_needed == 1)) && [[ -f "$BACKUP" ]]; then
 		log "還原舊 binary：$BACKUP → $CLI"
 		unpin
-		cp -p -- "$BACKUP" "$CLI" && log "已還原"
+		put_binary "$BACKUP" "$CLI" && log "已還原"
 	fi
 	[[ "$was_pinned" == yes ]] && pin
 	if ((service_stopped == 1)); then
@@ -147,27 +183,46 @@ log "下載完成並驗證通過"
 # --- 5. 停 → 換 → 起 ------------------------------------------------------
 
 cli_pinned && was_pinned=yes
-if [[ "$was_pinned" == yes ]] && ! sudo -n true 2>/dev/null; then
-	die "$CLI 被 chattr +i 釘住，但拿不到免密碼 sudo。請先手動 sudo chattr -i $CLI 再重跑"
-fi
+cli_managed && was_pinned=yes # 專用目錄不需要 root，一律釘回去
 
-log "停止 $UNIT"
-systemctl --user stop "$UNIT" || die "停不下 $UNIT"
-service_stopped=1
+if [[ "$CLI" == "$HOME_CLI" && "$was_pinned" == yes ]] && ! sudo -n true 2>/dev/null; then
+	# ~/code 被 chattr +i 釘住又沒有免密碼 sudo：不碰它，改用專用目錄那一份。
+	# 新 binary 在停服務之前就放好、釘好，停機時間只剩改 drop-in 與重啟。
+	log "$HOME_CLI 被 chattr +i 釘住、沒有免密碼 sudo：改用 $MANAGED_CLI（不需要 sudo）"
+	dropin=$(dropin_content) || die "看不懂 $UNIT_DIR/$UNIT 的 ExecStart（預期以 $HOME_CLI 開頭）"
+	mkdir -p -- "$MANAGED_DIR" "${DROPIN%/*}" && chmod u+w -- "$MANAGED_DIR" || die "建不出 $MANAGED_DIR"
+	put_binary "$tmp/code" "$MANAGED_CLI" || die "寫入新 binary 失敗"
+	chmod a-w -- "$MANAGED_DIR" || die "釘不住 $MANAGED_DIR"
 
-[[ "$was_pinned" == yes ]] && { unpin || die "解不開 chattr +i"; }
+	log "停止 $UNIT"
+	systemctl --user stop "$UNIT" || die "停不下 $UNIT"
+	service_stopped=1
 
-cp -p -- "$CLI" "$BACKUP" || die "備份舊 binary 失敗"
-restore_needed=1
+	switched=1
+	printf '%s\n' "$dropin" >"$DROPIN" || die "寫不進 $DROPIN"
+	systemctl --user daemon-reload || die "daemon-reload 失敗"
+	CLI="$MANAGED_CLI"
+	log "已改用 $MANAGED_CLI（$HOME_CLI 原封不動）"
+else
+	log "停止 $UNIT"
+	systemctl --user stop "$UNIT" || die "停不下 $UNIT"
+	service_stopped=1
 
-# 同目錄先落地再 rename，換檔是原子的
-cp -- "$tmp/code" "$CLI.new" || die "寫入新 binary 失敗"
-chmod 755 "$CLI.new" || die "chmod 失敗"
-mv -f -- "$CLI.new" "$CLI" || die "換檔失敗"
-log "已換上新 binary（備份在 $BACKUP）"
+	[[ "$was_pinned" == yes ]] && { unpin || die "解不開釘住"; }
 
-if [[ "$was_pinned" == yes ]]; then
-	pin || log "警告：重新釘住 $CLI 失敗，CLI 之後可能會自己更新"
+	cp -p -- "$CLI" "$BACKUP" || die "備份舊 binary 失敗"
+	restore_needed=1
+
+	put_binary "$tmp/code" "$CLI" || die "換檔失敗"
+	log "已換上新 binary（備份在 $BACKUP）"
+
+	if [[ "$was_pinned" == yes ]]; then
+		pin || log "警告：重新釘住 $CLI 失敗，CLI 之後可能會自己更新"
+	fi
+
+	if cli_managed && dropin=$(dropin_content); then
+		printf '%s\n' "$dropin" >"$DROPIN" && systemctl --user daemon-reload
+	fi
 fi
 
 log "啟動 $UNIT"
@@ -176,14 +231,14 @@ systemctl --user start "$UNIT" || die "啟動失敗"
 # --- 6. 驗收：連上了才算數 ------------------------------------------------
 
 connected=0
-for _ in $(seq 1 20); do
+for _ in $(seq 1 "$CONNECT_TRIES"); do
 	sleep 2
 	if "$CLI" tunnel status 2>/dev/null | grep -q '"tunnel":"Connected"'; then
 		connected=1
 		break
 	fi
 done
-((connected == 1)) || die "重啟後 40 秒內沒連上 relay"
+((connected == 1)) || die "重啟後 $((CONNECT_TRIES * 2)) 秒內沒連上 relay"
 
 scan_service
 ((host_count == 1)) || die "重啟後 host 行程數為 $host_count（預期 1）"

@@ -7,6 +7,9 @@ Documentation=file://@REPO@/README.md
 # 16:16:31」只隔 1.5 分鐘，任何以分鐘計的 timer 都追不上，只有 inotify 來得及。
 PathChanged=%h/code
 PathModified=%h/code
+# 改用專用目錄的機器（bin/tunnel-state.sh 的 MANAGED_CLI）；沒有這個檔案時不影響上面兩行
+PathChanged=%h/.local/share/code-tunnel/bin/code
+PathModified=%h/.local/share/code-tunnel/bin/code
 Unit=code-tunnel-watchdog.service
 TriggerLimitIntervalSec=10s
 TriggerLimitBurst=50
