@@ -92,8 +92,8 @@ cd <repo> && git pull && ./install.sh
 和 timer 照裝，只是少了「不讓它發生」那一層，退回成「發生後秒級收拾」。
 想明確跳過釘住這步：`./install.sh --no-pin`。
 
-**已經釘住、但沒有免密碼 sudo**（安裝時手動輸入過一次密碼）的機器不用做任何事：
-每週更新會自己改用不需要 root 的釘法，見「更新 VS Code CLI」的「不需要 sudo 的釘法」。
+**已經釘住、但沒有免密碼 sudo**（安裝時手動輸入過一次密碼）的機器：每週更新會改用不需要
+root 的釘法，但切換前**要真人登入一次**，見「更新 VS Code CLI」的「不需要 sudo 的釘法」。
 
 ### 部署完成後這台機器上的東西
 
@@ -199,12 +199,24 @@ immutable 屬性連 rename 都擋 —— CLI 就是靠「把舊檔搬去 `/tmp/.
 - 用 drop-in `~/.config/systemd/user/code-tunnel.service.d/10-managed-cli.conf`
   讓 service 改跑那一份；`~/code` 完全不碰，切換失敗就拿掉 drop-in 回到它
 
+**切換前要登入一次。** CLI 存的登入憑證是用執行檔的實際路徑加密的：同一個路徑換新版照樣
+讀得到，換到另一個路徑就讀不到，服務會停在等人登入、連不上 relay（2026-12-31 在 gpu2 踩到）。
+所以第一次更新只把新版放好就停下來，不碰服務，log 會寫要執行：
+
+```bash
+<repo>/bin/update-cli.sh --login    # 印出網址和代碼，用這台 tunnel 原本的 GitHub 帳號授權
+```
+
+新的憑證先放在 `~/.vscode/cli/managed-login/`，正在跑的服務不受影響；下次更新停了服務才換上，
+失敗就連同 `~/code` 的那份一起退回。切換之後路徑不再變，每週更新都不必再登入。
+
 保護是一樣的：CLI 更新自己要先在同一個目錄寫暫存檔、再 rename，目錄唯讀時兩步都會被擋
 （實測 1.133.0 在唯讀目錄執行 `code update`：`error copying to staging file: Permission denied`，
 檔案不變；同一個檔案放在可寫的目錄就會把自己換成新版）。差別是解鎖只要擁有者自己
 `chmod u+w`，所以之後每次更新都不需要 sudo。
 
-切換之後 `~/code` 是用不到的舊版，留著無妨；要刪的話：`sudo chattr -i ~/code && rm ~/code`。
+切換之後 `~/code` 是用不到的舊版，留著無妨；要刪的話：`sudo chattr -i ~/code && rm ~/code`
+（它的憑證 `~/.vscode/cli/token.json.prev` 也可以一起刪）。
 下面提到 `~/code` 的指令，改用專用目錄那一份的路徑。
 
 **2. 更新走 `update-cli.sh`**
@@ -222,9 +234,9 @@ immutable 屬性連 rename 都擋 —— CLI 就是靠「把舊檔搬去 `/tmp/.
 | 比對 commit，一樣就結束 | 沒事不要動服務 |
 | **有人連線中就跳過** | 換 binary 必須重啟，會踢掉 tunnel 裡所有終端機。寧可這週不更新 |
 | 下載、解壓、跑新 binary 驗 commit —— **全部在停服務之前** | 網路失敗／檔案損毀時，服務根本沒被碰過（實測撞過 429 限流，tunnel 毫髮無傷） |
-| 停服務 → 解鎖 → 備份 → 換檔 → 重新釘住 → 啟動 | 唯一安全的順序（切換到專用目錄的那一次：先放好新版 → 停服務 → 寫 drop-in → 啟動） |
+| 停服務 → 解鎖 → 備份 → 換檔 → 重新釘住 → 啟動 | 唯一安全的順序（切換到專用目錄的那一次：先放好新版 → 確認已登入 → 停服務 → 寫 drop-in、換憑證 → 啟動） |
 | 等 relay 連上 ＋ 確認 host 數為 1 才算成功 | 「服務起來了」不等於「連得進去」 |
-| 任何一步失敗 → 停服務、還原 `~/.vscode/cli/code.prev`（切換的那一次是拿掉 drop-in）、把服務拉回來 | 寧可停在舊版，不要停在沒有服務 |
+| 任何一步失敗 → 停服務、還原 `~/.vscode/cli/code.prev`（切換的那一次是拿掉 drop-in、換回原本的憑證）、把服務拉回來 | 寧可停在舊版，不要停在沒有服務 |
 
 實測一次完整更新（1.132.1 → 1.133.0）從頭到尾 **11.7 秒**。
 
@@ -389,7 +401,7 @@ cgroup 是 systemd 的記帳來源，裡面只會有這個服務 fork 出來的�
 ├── bin/
 │   ├── tunnel-state.sh                    共用狀態判定（cgroup 掃描），被下面兩支 source
 │   ├── tunnel-watchdog.sh                 檢查邏輯，支援 --dry-run
-│   └── update-cli.sh                      受控更新（停 → 換 → 起），支援 --check / --force
+│   └── update-cli.sh                      受控更新（停 → 換 → 起），支援 --check / --force / --login
 └── systemd/
     ├── code-tunnel-watchdog.service       oneshot（模板，@REPO@ 由 install.sh 代入）
     ├── code-tunnel-watchdog.timer         每 5 分鐘兜底

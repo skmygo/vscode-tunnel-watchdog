@@ -18,6 +18,7 @@
 #   update-cli.sh            有新版才更新，沒有就直接結束
 #   update-cli.sh --check    只比對版本，不動任何東西
 #   update-cli.sh --force    不比對版本，直接重裝目前 stable
+#   update-cli.sh --login    切換到專用目錄之前要做一次的登入（要真人），不碰服務
 #
 # 由 code-tunnel-update.timer 每週凌晨自動叫一次。
 #
@@ -30,13 +31,21 @@ STATE_DIR="$HOME/.vscode/cli"
 BACKUP="$STATE_DIR/code.prev"
 LOCK="$STATE_DIR/update-cli.lock"
 
+# CLI 存的登入憑證是用執行檔的實際路徑加密的：同一個路徑換新版照樣讀得到，
+# 換到別的路徑（~/code → 專用目錄）就讀不到，會停在等人登入。所以切換前要用新路徑登入一次。
+# 那一份先放在 LOGIN_DIR，停了服務才換上，在那之前正在跑的 ~/code 用的憑證不受影響。
+TOKEN="$STATE_DIR/token.json"
+TOKEN_PREV="$TOKEN.prev"
+LOGIN_DIR="$STATE_DIR/managed-login"
+
 MODE=update
 case "${1:-}" in
 	--check) MODE=check ;;
 	--force) MODE=force ;;
+	--login) MODE=login ;;
 	"") ;;
 	*)
-		echo "未知參數：$1（可用：--check / --force）" >&2
+		echo "未知參數：$1（可用：--check / --force / --login）" >&2
 		exit 2
 		;;
 esac
@@ -53,6 +62,7 @@ CONNECT_TRIES="${CODE_TUNNEL_CONNECT_TRIES:-20}"
 service_stopped=0
 restore_needed=0
 switched=0
+token_swapped=0
 was_pinned=no
 tmp=""
 
@@ -66,6 +76,11 @@ pin() {
 }
 unpin() {
 	if cli_managed; then chmod u+w -- "$MANAGED_DIR"; else sudo -n chattr -i -- "$CLI" 2>/dev/null; fi
+}
+
+# 用專用目錄那一份 CLI 操作 LOGIN_DIR 裡的登入（指定存檔案，不要動到系統 keyring 裡的舊憑證）
+managed_user() {
+	VSCODE_CLI_USE_FILE_KEYCHAIN=1 "$MANAGED_CLI" --cli-data-dir "$LOGIN_DIR" tunnel user "$@"
 }
 
 # 把一個 binary 放到 $2：同目錄先落地再 rename，換檔是原子的
@@ -96,6 +111,9 @@ die() {
 		log "拿掉 $DROPIN，改回 $HOME_CLI"
 		rm -f -- "$DROPIN"
 		systemctl --user daemon-reload
+		if ((token_swapped == 1)); then
+			if [[ -f "$TOKEN_PREV" ]]; then mv -f -- "$TOKEN_PREV" "$TOKEN"; else rm -f -- "$TOKEN"; fi
+		fi
 	elif ((restore_needed == 1)) && [[ -f "$BACKUP" ]]; then
 		log "還原舊 binary：$BACKUP → $CLI"
 		unpin
@@ -113,6 +131,22 @@ mkdir -p -- "$STATE_DIR"
 exec 9>"$LOCK"
 if ! flock -n 9; then
 	log "已有另一個更新在進行中，本次結束"
+	exit 0
+fi
+
+# --- 0. 切換到專用目錄之前的登入 ------------------------------------------
+
+if [[ "$MODE" == login ]]; then
+	if cli_managed; then
+		log "已經在用 $MANAGED_CLI，不需要再登入"
+		exit 0
+	fi
+	[[ -x "$MANAGED_CLI" ]] || die "還沒有 $MANAGED_CLI，先跑一次 update-cli.sh 讓它放好"
+	mkdir -p -- "$LOGIN_DIR" && chmod 700 -- "$LOGIN_DIR" || die "建不出 $LOGIN_DIR"
+	log "請用這台 tunnel 原本的 GitHub 帳號授權："
+	managed_user login --provider github || die "登入沒有完成"
+	managed_user show >/dev/null 2>&1 || die "登入之後讀不到憑證"
+	log "登入完成，下次更新會自動切換（要現在就更新：systemctl --user start code-tunnel-update.service）"
 	exit 0
 fi
 
@@ -193,6 +227,8 @@ if [[ "$CLI" == "$HOME_CLI" && "$was_pinned" == yes ]] && ! sudo -n true 2>/dev/
 	mkdir -p -- "$MANAGED_DIR" "${DROPIN%/*}" && chmod u+w -- "$MANAGED_DIR" || die "建不出 $MANAGED_DIR"
 	put_binary "$tmp/code" "$MANAGED_CLI" || die "寫入新 binary 失敗"
 	chmod a-w -- "$MANAGED_DIR" || die "釘不住 $MANAGED_DIR"
+	managed_user show >/dev/null 2>&1 ||
+		die "換到 $MANAGED_CLI 之前要先登入一次（憑證綁執行檔路徑）；服務沒有動過。請執行：$(realpath "${BASH_SOURCE[0]}") --login"
 
 	log "停止 $UNIT"
 	systemctl --user stop "$UNIT" || die "停不下 $UNIT"
@@ -201,6 +237,13 @@ if [[ "$CLI" == "$HOME_CLI" && "$was_pinned" == yes ]] && ! sudo -n true 2>/dev/
 	switched=1
 	printf '%s\n' "$dropin" >"$DROPIN" || die "寫不進 $DROPIN"
 	systemctl --user daemon-reload || die "daemon-reload 失敗"
+	if [[ -f "$TOKEN" ]]; then
+		cp -p -- "$TOKEN" "$TOKEN_PREV" || die "備份登入憑證失敗"
+	else
+		rm -f -- "$TOKEN_PREV"
+	fi
+	token_swapped=1
+	cp -p -- "$LOGIN_DIR/token.json" "$TOKEN.new" && mv -f -- "$TOKEN.new" "$TOKEN" || die "換上新的登入憑證失敗"
 	CLI="$MANAGED_CLI"
 	log "已改用 $MANAGED_CLI（$HOME_CLI 原封不動）"
 else
@@ -243,4 +286,5 @@ done
 scan_service
 ((host_count == 1)) || die "重啟後 host 行程數為 $host_count（預期 1）"
 
+((switched == 1)) && rm -rf -- "${LOGIN_DIR:?}"
 log "更新完成：$current → $latest，tunnel 已連線，host_count=1"

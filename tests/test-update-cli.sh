@@ -30,12 +30,15 @@ publish() { # 「最新版」換成 $1
 	mkdir -p "$HOME/dl" && cp "$WORK/$1" "$HOME/dl/code" && tar -czf "$HOME/dl/cli.tar.gz" -C "$HOME/dl" code && echo "$1" >"$HOME/dl/latest"
 }
 update() { "$REPO/bin/update-cli.sh" "$@" >"$HOME/out.log" 2>&1; }
+token_of() { cat "$HOME/.vscode/cli/token.json"; }
+login() { ! update && update --login; } # 切換前要做一次的登入：第一次更新只放好新版，接著登入
 
 setup() { # $1 = 情境名稱
 	export HOME="$WORK/home-$1" CODE_TUNNEL_UNIT="code-tunnel-test-$$-$1.service" CODE_TUNNEL_UNIT_DIR="$RUN_UNITS" CODE_TUNNEL_CONNECT_TRIES=1
 	mkdir -p "$HOME/bin" "$HOME/.vscode/cli/servers/x" "$RUN_UNITS"
 	export PATH="$HOME/bin:/usr/bin:/bin"
 	cp "$WORK/$OLD" "$HOME/code"
+	printf '%s' "$HOME/code" >"$HOME/.vscode/cli/token.json" # 已經用 ~/code 登入
 	MANAGED="$HOME/.local/share/code-tunnel/bin/code"
 	DROPIN="$RUN_UNITS/$CODE_TUNNEL_UNIT.d/10-managed-cli.conf"
 	cat >"$HOME/bin/curl" <<-'S'
@@ -73,8 +76,21 @@ teardown() {
 }
 start() { systemctl --user start "$CODE_TUNNEL_UNIT" && sleep 0.5; }
 
-t_no_sudo_switches_to_the_managed_dir() {
+t_switch_without_login_leaves_the_service_alone() {
 	start; publish "$NEW"
+	local pid; pid=$(prop MainPID)
+	! update || fail "新路徑還沒登入，應該算失敗" || return
+	grep -q -- '--login' "$HOME/out.log" || fail "沒有說要怎麼登入" || return
+	[[ "$(prop MainPID)" == "$pid" && ! -e "$DROPIN" && "$(token_of)" == "$HOME/code" ]] || fail "不該停服務或動到憑證"
+}
+t_login_does_not_touch_the_running_service() {
+	start; publish "$NEW"
+	local pid; pid=$(prop MainPID)
+	login || fail "登入應該成功" || return
+	[[ "$(prop MainPID)" == "$pid" && ! -e "$DROPIN" && "$(token_of)" == "$HOME/code" ]] || fail "登入時就動到服務或正在用的憑證"
+}
+t_no_sudo_switches_to_the_managed_dir() {
+	start; publish "$NEW"; login || fail "登入應該成功" || return
 	local before; before=$(stat -c '%i %Y %s' "$HOME/code"; sha256sum <"$HOME/code")
 	update || fail "更新應該成功" || return
 	[[ "$(exe)" == "$MANAGED" && "$(commit_of "$MANAGED")" == "$NEW" ]] || fail "service 沒有改跑專用目錄的新版" || return
@@ -92,12 +108,15 @@ t_no_sudo_switches_to_the_managed_dir() {
 	update && grep -q '已是最新版' "$HOME/out.log" && [[ "$(prop MainPID)" == "$pid" ]] || fail "已是最新版時不該重啟"
 }
 t_failed_switch_goes_back_to_home_code() {
-	start; publish "$BAD"
+	start; publish "$BAD"; login || fail "登入應該成功" || return
 	! update || fail "連不上的新版應該算失敗" || return
-	[[ "$(exe)" == "$HOME/code" && ! -e "$DROPIN" && "$(prop ActiveState)" == active ]] || fail "沒有退回 ~/code"
+	[[ "$(exe)" == "$HOME/code" && ! -e "$DROPIN" && "$(prop ActiveState)" == active ]] || fail "沒有退回 ~/code" || return
+	[[ "$(token_of)" == "$HOME/code" ]] || fail "憑證沒有一起退回" || return
+	# 登入過的那份留著：下次有好的新版就直接切換，不必再登入
+	publish "$NEW"; update && [[ "$(exe)" == "$MANAGED" ]] || fail "下一次更新應該成功"
 }
 t_failed_update_restores_the_previous_managed_binary() {
-	start; publish "$NEW"; update || fail "第一次更新應該成功" || return
+	start; publish "$NEW"; { login && update; } || fail "第一次更新應該成功" || return
 	publish "$BAD"
 	! update || fail "連不上的新版應該算失敗" || return
 	[[ "$(exe)" == "$MANAGED" && "$(commit_of "$MANAGED")" == "$NEW" && ! -w "${MANAGED%/*}" ]] || fail "沒有還原前一版"
