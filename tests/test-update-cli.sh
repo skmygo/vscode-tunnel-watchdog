@@ -34,7 +34,7 @@ token_of() { cat "$HOME/.vscode/cli/token.json"; }
 login() { ! update && update --login; } # 切換前要做一次的登入：第一次更新只放好新版，接著登入
 
 setup() { # $1 = 情境名稱
-	export HOME="$WORK/home-$1" CODE_TUNNEL_UNIT="code-tunnel-test-$$-$1.service" CODE_TUNNEL_UNIT_DIR="$RUN_UNITS" CODE_TUNNEL_CONNECT_TRIES=1
+	export HOME="$WORK/home-$1" CODE_TUNNEL_UNIT="code-tunnel-test-$$-$1.service" CODE_TUNNEL_UNIT_DIR="$RUN_UNITS" CODE_TUNNEL_CONNECT_TRIES=1 CODE_TUNNEL_CERT_WAIT=0
 	mkdir -p "$HOME/bin" "$HOME/.vscode/cli/servers/x" "$RUN_UNITS"
 	export PATH="$HOME/bin:/usr/bin:/bin"
 	cp "$WORK/$OLD" "$HOME/code"
@@ -43,6 +43,17 @@ setup() { # $1 = 情境名稱
 	DROPIN="$RUN_UNITS/$CODE_TUNNEL_UNIT.d/10-managed-cli.conf"
 	cat >"$HOME/bin/curl" <<-'S'
 		#!/bin/bash
+		# 憑證驗證失敗：$HOME/cert-fail-check（查版本）、cert-fail-download（下載）裡的數字是還要失敗幾次。
+		# 跟真的 curl 一樣：--retry 不管這種錯誤、回 60，而且失敗時 -w 照樣有輸出
+		case "$*" in *' -I '*) kind=check ;; *) kind=download ;; esac
+		echo "$*" >>"$HOME/curl-$kind.log"
+		left=$(cat "$HOME/cert-fail-$kind" 2>/dev/null || echo 0)
+		if ((left > 0)); then
+			echo $((left - 1)) >"$HOME/cert-fail-$kind"
+			echo "curl: (60) SSL certificate problem: unable to get local issuer certificate" >&2
+			[[ $kind == check ]] && printf '%s' "${*: -1}"
+			exit 60
+		fi
 		case "$*" in
 		*' -I '*) echo "https://example.test/stable/$(cat "$HOME/dl/latest")/cli.tar.gz" ;;
 		*) while [[ "$1" != -o ]]; do shift; done; cp "$HOME/dl/cli.tar.gz" "$2" ;;
@@ -136,6 +147,24 @@ t_failed_update_with_sudo_restores_home_code() {
 	touch "$HOME/sudo-ok"; start; publish "$BAD"
 	! update || fail "連不上的新版應該算失敗" || return
 	[[ "$(exe)" == "$HOME/code" && "$(commit_of "$HOME/code")" == "$OLD" && -e "$HOME/immutable" ]] || fail "沒有還原 ~/code"
+}
+t_certificate_failure_is_retried_until_it_recovers() {
+	touch "$HOME/sudo-ok"; start; publish "$NEW"
+	echo 2 >"$HOME/cert-fail-check"; echo 2 >"$HOME/cert-fail-download"
+	update || fail "憑證恢復之後更新應該成功" || return
+	[[ "$(exe)" == "$HOME/code" && "$(commit_of "$HOME/code")" == "$NEW" ]] || fail "沒有換上新版"
+}
+t_persistent_certificate_failure_leaves_the_service_alone() {
+	touch "$HOME/sudo-ok"; start; publish "$NEW"
+	local pid kind; pid=$(prop MainPID)
+	for kind in check download; do
+		echo 999 >"$HOME/cert-fail-$kind"
+		! update || fail "$kind 一直憑證失敗，應該算失敗" || return
+		(($(wc -l <"$HOME/curl-$kind.log") > 1)) || fail "$kind 沒有重試就放棄" || return
+		! grep -qE -- '(^| )(--insecure|-[a-zA-Z]*k[a-zA-Z]*)( |$)' "$HOME/curl-$kind.log" || fail "$kind 關掉了憑證檢查" || return
+		[[ "$(prop MainPID)" == "$pid" && "$(commit_of "$HOME/code")" == "$OLD" && -e "$HOME/immutable" && ! -e "$DROPIN" ]] || fail "$kind 失敗時不該動到服務或 ~/code" || return
+		rm -f "$HOME/cert-fail-$kind"
+	done
 }
 
 declare -A pids

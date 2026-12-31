@@ -56,6 +56,24 @@ log() { printf '%s\n' "$*"; }
 # 暫時性錯誤，會自己退讓重試 — 每週自動跑時撞上就不必等下一週。
 CURL=(curl -fsSL --retry 4 --retry-delay 15 --retry-max-time 180)
 
+# 憑證驗證失敗（curl 60）不在 curl --retry 的範圍內，只連一次就放棄。公司防火牆偶爾會攔截
+# 這個連線、換上自己的憑證，約一分鐘內恢復，所以隔一段時間再試；憑證檢查不關掉。
+CERT_TRIES=5
+CERT_WAIT="${CODE_TUNNEL_CERT_WAIT:-30}" # 秒（測試會調小）
+
+fetch() {
+	local try out rc
+	for ((try = 1; ; try++)); do
+		out=$("${CURL[@]}" "$@") # 失敗時 -w 也會輸出，只留最後一次的
+		rc=$?
+		((rc == 60 && try < CERT_TRIES)) || break
+		log "憑證驗證失敗（第 $try/$CERT_TRIES 次），$CERT_WAIT 秒後再試" >&2
+		sleep "$CERT_WAIT"
+	done
+	printf '%s' "$out"
+	return "$rc"
+}
+
 # 重啟後等 relay 連上，每 2 秒看一次、最多看幾次（測試會調小）
 CONNECT_TRIES="${CODE_TUNNEL_CONNECT_TRIES:-20}"
 
@@ -166,7 +184,7 @@ current=$(cli_commit "$CLI")
 [[ -n "$current" ]] || die "讀不到目前版本（$CLI --version 沒有輸出 commit）"
 
 # latest 端點會 302 到帶著 commit 的實際下載位址，用它判斷最新版是哪個 commit
-resolved=$("${CURL[@]}" -I -o /dev/null -w '%{url_effective}' "$LATEST_URL") ||
+resolved=$(fetch -I -o /dev/null -w '%{url_effective}' "$LATEST_URL") ||
 	die "查不到最新版（連不上 update.code.visualstudio.com？）"
 latest=$(grep -oE '[0-9a-f]{40}' <<<"$resolved" | head -1)
 [[ -n "$latest" ]] || die "最新版位址裡解不出 commit：$resolved"
@@ -205,7 +223,7 @@ fi
 tmp=$(mktemp -d "$STATE_DIR/update.XXXXXX") || die "建不出暫存目錄"
 
 log "下載 $VARIANT ..."
-"${CURL[@]}" "$LATEST_URL" -o "$tmp/cli.tar.gz" || die "下載失敗"
+fetch "$LATEST_URL" -o "$tmp/cli.tar.gz" || die "下載失敗"
 tar -xzf "$tmp/cli.tar.gz" -C "$tmp" || die "解壓失敗（下載檔可能不完整）"
 [[ -x "$tmp/code" ]] || die "解壓後找不到可執行的 code"
 
